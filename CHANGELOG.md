@@ -2,6 +2,10 @@
 
 Newest first. Dates are when the build was pushed.
 
+## Dec 13 2026
+
+- **Cluster Themes 0.19.12, HUD Widgets 0.15.11:** smoother gauges on every theme and HUD layout. Needles, rev bars, arcs and dials used to jump to each new value 20 times a second. Now each new value goes to the cluster as a short ramp (cluster-render's `animate`), from where the needle is to the new value over the time since the last one (40 to 150 ms), and the cluster plays it at its own frame rate. The bytes sent stay about the same: one small message per change, as before. The tach filter is shorter (60 ms instead of 120 ms), since the ramp now does the smoothing, so the needle also lags less. Shift lights and segment bars still switch at once. A new **Smooth gauges** setting (on by default) turns this off and brings back the old behavior exactly. The bench now plays uniform animations, so this can be seen there. Not yet tested on a car.
+
 ## Nov 28 2026
 
 - **Cluster Themes 0.19.11, HUD Widgets 0.15.10:** a **Power** setting in Cluster Themes (issue #37): hp or kW, whatever the speed unit. It starts on Match speed (hp with mph, kW with km/h), so nothing changes until you pick one. The Map tab and the README now use the new name of robertnisipeanu's app, Maps on cluster (it was Waze on Cluster). Not yet tested on a car.

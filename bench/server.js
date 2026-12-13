@@ -147,7 +147,7 @@ function sceneMeta() {
         key: l.key, conn: l.conn, ref: l.ref, app: l.app, kind: l.kind, target: l.target,
         class: l.class, z: l.z, x: l.x, y: l.y, w: l.w, h: l.h, visible: l.visible, opacity: l.opacity,
         sx: l.sx, sy: l.sy, px: l.px, py: l.py, rotate: l.rotate,
-        exclusive: l.exclusive, iw: l.iw, ih: l.ih, fs: l.fs, time: l.time, uniforms: l.uniforms, binds: l.binds, format: l.format,
+        exclusive: l.exclusive, iw: l.iw, ih: l.ih, fs: l.fs, time: l.time, uniforms: l.uniforms, anims: l.anims, binds: l.binds, format: l.format,
         state: l.state, reason: l.reason, warnings: l.kind === 'asset' ? [] : layerWarnings(l),
     }));
 }
@@ -269,7 +269,7 @@ const renderServer = net.createServer((sock) => {
                     key, conn, ref: m.ref, app: st.app, kind: m.kind, target: m.target,
                     class: m.class || 'content', z: m.z || 0, x: m.x || 0, y: m.y || 0, w: m.w || 0, h: m.h || 0,
                     visible: m.visible === undefined ? 1 : m.visible, opacity: m.opacity === undefined ? 1 : m.opacity,
-                    exclusive: m.exclusive || 0, uniforms: {}, state: 'shown', reason: '',
+                    exclusive: m.exclusive || 0, uniforms: {}, anims: {}, state: 'shown', reason: '',
                 };
                 // scale / rotation about the pivot (PROTOCOL.md: sx, sy default 1; px, py default the rect's centre)
                 ['sx', 'sy', 'px', 'py', 'rotate'].forEach((k) => { if (m[k] !== undefined) nl[k] = m[k]; });
@@ -371,6 +371,37 @@ const renderServer = net.createServer((sock) => {
                     if (v.length > 1024 || v.length % WIDTH[m.type]) return refuse('uniform', m.ref, 'uniform ' + m.name + ': ' + v.length + ' numbers is not whole ' + m.type + 's (or over 1024)');
                 } else if (v.length > 4) return refuse('uniform', m.ref, 'uniform ' + m.name + ': ' + v.length + ' numbers without a type (max 4)');
                 l.uniforms[m.name] = { v, type: m.type || null };
+                sceneChanged();
+                return;
+            }
+            case 'animate': {
+                // PROTOCOL.md "Animations": the renderer plays it on its own clock, nothing sent per frame. The bench
+                // plays uniform animations on effect layers (the page interpolates); other properties only warn.
+                if (!l) return refuse('animate', m.ref, 'no such layer');
+                if (!(m.anim >= 1)) return refuse('animate', m.ref, 'anim must be 1 or more');
+                if (m.property !== 'uniform') { log('warn', 'bench: animate ' + m.property + ' is not drawn by the bench'); return; }
+                if (l.kind !== 'effect') return refuse('animate', m.ref, 'uniform animation on a ' + l.kind + ' layer');
+                if (!m.name) return refuse('animate', m.ref, 'a uniform animation needs a name');
+                const keys = String(m.keys).trim().split(/\s+/).map((k) => {
+                    const i = k.indexOf(':');
+                    return i > 0 ? [Number(k.slice(0, i))].concat(k.slice(i + 1).split(',').map(Number)) : null;
+                });
+                if (!keys.length || keys.length > 256 || keys.some((k) => !k || k.some((n) => !isFinite(n))))
+                    return refuse('animate', m.ref, 'keys do not parse: "' + m.keys + '"');
+                const width = keys[0].length - 1;
+                if ([1, 3, 4].indexOf(width) < 0 || keys.some((k) => k.length - 1 !== width))
+                    return refuse('animate', m.ref, 'every key 1, 3 or 4 values, the same number');
+                if (keys.some((k, i) => i && k[0] < keys[i - 1][0])) return refuse('animate', m.ref, 'key times must ascend');
+                const interp = m.interp || 'linear';
+                if (['linear', 'step'].indexOf(interp) < 0) log('warn', 'bench: interp ' + interp + ' played as linear');
+                l.anims[m.anim] = { name: m.name, keys, loop: m.loop ? 1 : 0, interp, t0: Date.now() };
+                st.anims = (st.anims || 0) + 1;
+                sceneChanged();
+                return;
+            }
+            case 'stop': {
+                if (!l) return refuse('stop', m.ref, 'no such layer');
+                if (l.anims) delete l.anims[m.anim];
                 sceneChanged();
                 return;
             }
