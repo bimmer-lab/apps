@@ -309,6 +309,11 @@ const PIXEL_BYTES = 16 * 1024 * 1024;   // cluster-render's pixel memory for eve
 const SHEET_AREA_FRAC = 4;       // the first sheet size limit: 1/4 of the target area (see the header)
 const TICK_MS = 50;              // 20 Hz: shift bar and gauges
 const TEXT_MS = 200;             // text re-draws at most 5 times a second (what BMW's own readouts do)
+// "smoothGauges": a gauge's new value is sent as a short ramp the KOMBI plays on its own clock (cluster-render
+// "animate", PROTOCOL.md "Animations"), from where the needle is now to the new value over the time since the last
+// one, so needles and bars move at the cluster's frame rate instead of in 20 Hz steps, for about the same bytes
+const GLIDE_MIN_MS = 40, GLIDE_MAX_MS = 150;
+const RPM_TAU_MS = 120, RPM_TAU_SMOOTH_MS = 60;   // the tach filter; shorter with smoothGauges (the ramp smooths)
 const TARGET_SIZES = { hud: [800, 480], panel: [1920, 720] };
 const MODE_KEY = { comfort: 'inComfort', sport: 'inSport', eco: 'inEco' };
 // a plug-in hybrid's eDrive mode (issue #31; the idea from FDX100's KurdBimmer Themes): its own theme when the driver
@@ -2667,8 +2672,36 @@ class HudApp {
         const dt = this.lastTickT ? Math.min(500, now - this.lastTickT) : 0;
         this.lastTickT = now;
         if (!isNum(raw)) { this.rpmF = null; this.rpmShown = null; return; }
-        this.rpmF = isNum(this.rpmF) ? this.rpmF + (raw - this.rpmF) * (1 - Math.exp(-dt / 120)) : raw;
+        this.rpmF = isNum(this.rpmF) ? this.rpmF + (raw - this.rpmF) * (1 - Math.exp(-dt / (this._smooth() ? RPM_TAU_SMOOTH_MS : RPM_TAU_MS))) : raw;
         if (!isNum(this.rpmShown) || Math.abs(this.rpmF - this.rpmShown) >= 40) this.rpmShown = Math.max(0, Math.round(this.rpmF / 50) * 50);
+    }
+
+    /** "smoothGauges" (on unless set off; HUD Widgets and Cluster Themes both have it). */
+    _smooth() { return this.setting('smoothGauges') !== false; }
+
+    /**
+     * A gauge uniform (1, 3 or 4 numbers) sent smoothly: with "smoothGauges" on, an animation the renderer plays by
+     * itself, from where the needle is now to vals over the time since the last value (GLIDE_MIN_MS..GLIDE_MAX_MS),
+     * replacing the last one (one animation per uniform, cluster_render_client animate()'s anim). force (a layer
+     * just made or redrawn): set at once. Off, or the animation refused here: uniform() as before.
+     */
+    _glide(x, name, vals, force) {
+        const now = Date.now(), g = x.glide || (x.glide = {}), p = g[name];
+        const r = (v) => Math.round(v * 1e5) / 1e5;
+        if (!this._smooth() || force || !p) {
+            x.c.uniform(x.ref, name, vals);
+            // an animation already playing on it would hide the value: replace it with one that holds the value
+            const anim = p && p.anim ? x.c.animate(x.ref, { property: 'uniform', name, keys: [[0].concat(vals.map(r))], anim: p.anim }) : 0;
+            g[name] = { from: vals, to: vals, at: now, dur: 0, anim };
+            return;
+        }
+        const f = p.dur > 0 ? Math.min(1, (now - p.at) / p.dur) : 1;
+        const cur = p.from.map((v, i) => v + (p.to[i] - v) * f);
+        const dur = Math.round(Math.max(GLIDE_MIN_MS, Math.min(GLIDE_MAX_MS, now - p.at)));
+        const anim = x.c.animate(x.ref, { property: 'uniform', name, anim: p.anim,
+            keys: [[0].concat(cur.map(r)), [dur].concat(vals.map(r))] });
+        if (!anim) { x.c.uniform(x.ref, name, vals); g[name] = { from: vals, to: vals, at: now, dur: 0, anim: 0 }; return; }
+        g[name] = { from: cur, to: vals, at: now, dur, anim };
     }
 
     _update(x, now, force) {
@@ -2801,7 +2834,7 @@ class HudApp {
             const key = q + (this.flash ? 'f' : '');
             if (!force && key === x.last) return;
             x.last = key;
-            x.c.uniform(x.ref, 'u_value', [q]);
+            this._glide(x, 'u_value', [q], force);
             x.c.uniform(x.ref, 'u_flash', [this.flash ? 1 : 0]);
         } else if (w.type === 'shiftbar' || w.type === 'revarc') {
             const rpm = this._raw('rpm');
@@ -2811,7 +2844,7 @@ class HudApp {
             const key = q + (this.flash ? 'f' : '');
             if (!force && key === x.last) return;
             x.last = key;
-            x.c.uniform(x.ref, 'u_value', [q]);
+            this._glide(x, 'u_value', [q], force);
             x.c.uniform(x.ref, 'u_flash', [this.flash ? 1 : 0]);
         } else if (w.type === 'arc' || w.type === 'meter') {
             // a meter with a "slot" (Dyno) shows the bar of whatever sensor that readout slot shows (TILE_BAR)
@@ -2829,7 +2862,7 @@ class HudApp {
             const key = q + '|' + pk;
             if (!force && key === x.last) return;
             x.last = key;
-            x.c.uniform(x.ref, 'u_value', [q]);
+            this._glide(x, 'u_value', [q], force);
             if (w.peak) x.c.uniform(x.ref, 'u_peak', [pk > q ? pk : -1]);
         } else if (w.type === 'sdash') {
             const us = this.setting('units') === 'us';
@@ -2852,10 +2885,10 @@ class HudApp {
             if (!force && key === x.last) return;
             x.last = key;
             if (w.road) x.c.uniform(x.ref, 'u_road', [w.road[0], w.road[1], vals[4], 1]);
-            x.c.uniform(x.ref, 'u_speed', [vals[0]]);
-            x.c.uniform(x.ref, 'u_rpm', [vals[1]]);
-            x.c.uniform(x.ref, 'u_fuel', [vals[2]]);
-            x.c.uniform(x.ref, 'u_oil', [vals[3]]);
+            this._glide(x, 'u_speed', [vals[0]], force);
+            this._glide(x, 'u_rpm', [vals[1]], force);
+            this._glide(x, 'u_fuel', [vals[2]], force);
+            this._glide(x, 'u_oil', [vals[3]], force);
         } else if (w.type === 'vdash') {
             const T = w.tach, q = (v) => Math.round(Math.min(1, Math.max(0, v)) * 400) / 400;
             const frac = (g) => { const v = g && g.signal ? this._raw(g.signal) : null; return isNum(v) ? q((v - g.min) / (g.max - g.min)) : 0; };
@@ -2867,7 +2900,7 @@ class HudApp {
             const key = [isNum(rpm) ? q(rpm / VDASH_RPM) : 0].concat(rv, bv, [on, pv, this.setting('mapUp') ? 1 : 0]).join('|');
             if (!force && key === x.last) return;
             x.last = key;
-            x.c.uniform(x.ref, 'u_tachA', [T[4], T[5], T[6], isNum(rpm) ? q(rpm / VDASH_RPM) : 0]);
+            this._glide(x, 'u_tachA', [T[4], T[5], T[6], isNum(rpm) ? q(rpm / VDASH_RPM) : 0], force);
             const ru = [], bu = [];
             rings.forEach((g, i) => ru.push(g ? g.cx - w.x : 0, g ? g.cy - w.y : 0, g ? g.r : 0, rv[i]));
             // the bars sit under the map window: gone while the map shows
@@ -2886,10 +2919,10 @@ class HudApp {
             const key = vals.join('|');
             if (!force && key === x.last) return;
             x.last = key;
-            x.c.uniform(x.ref, 'u_speed', [vals[0]]);
-            x.c.uniform(x.ref, 'u_rpm', [vals[1]]);
-            x.c.uniform(x.ref, 'u_fuel', [vals[2]]);
-            x.c.uniform(x.ref, 'u_oil', [vals[3]]);
+            this._glide(x, 'u_speed', [vals[0]], force);
+            this._glide(x, 'u_rpm', [vals[1]], force);
+            this._glide(x, 'u_fuel', [vals[2]], force);
+            this._glide(x, 'u_oil', [vals[3]], force);
         } else if (w.type === 'mdash') {
             const vals = x.gauges.map(([u, G]) => {
                 const v = G.signal ? this._raw(G.signal) : null;
@@ -2903,7 +2936,7 @@ class HudApp {
             const key = vals.map((v) => v[2]).join('|') + '|' + lit.join('|');
             if (!force && key === x.last) return;
             x.last = key;
-            vals.forEach(([u, G, v]) => x.c.uniform(x.ref, u, [G.cx || 0, G.cy || 0, G.r || 0, v]));
+            vals.forEach(([u, G, v]) => this._glide(x, u, [G.cx || 0, G.cy || 0, G.r || 0, v], force));
             x.c.uniform(x.ref, 'u_segLit', lit);
         } else if (w.type === 'mtach') {
             const rpm = this._raw('rpm'), sp = this._shift();
@@ -2911,7 +2944,7 @@ class HudApp {
             const key = Math.round(v * 600) + '|' + sp.now;
             if (!force && key === x.last) return;
             x.last = key;
-            x.c.uniform(x.ref, 'u_value', [v]);
+            this._glide(x, 'u_value', [v], force);
             x.c.uniform(x.ref, 'u_shiftNow', [sp.now ? 1 : 0]);
         } else if (w.type === 'segbar') {
             const v = this._raw(w.signal);
@@ -2926,7 +2959,7 @@ class HudApp {
             const key = v + '|' + sp.rpm + '|' + peak + '|' + sp.now;
             if (!force && key === x.last) return;
             x.last = key;
-            x.c.uniform(x.ref, 'u_value', [v]);
+            this._glide(x, 'u_value', [v], force);
             x.c.uniform(x.ref, 'u_shift', [sp.rpm]);
             x.c.uniform(x.ref, 'u_peak', [peak]);
             x.c.uniform(x.ref, 'u_shiftNow', [sp.now ? 1 : 0]);

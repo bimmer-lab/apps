@@ -154,6 +154,32 @@
     if (uniformNotes.has(k)) return;
     uniformNotes.add(k); addLog({ level: 'warn', text: 'bench: layer ' + l.ref + ' uniform ' + name + ': ' + why });
   }
+  /* PROTOCOL.md "Animations": the newest animation of a uniform plays on the renderer's clock; keys [t, v...]
+   * (t in ms from when the service took it); linear or step; holds the last key unless it loops. */
+  function animAt(a, now) {
+    const k = a.keys, end = k[k.length - 1][0];
+    let t = now - a.t0;
+    if (a.loop && end > 0) t = ((t % end) + end) % end;
+    if (t <= k[0][0]) return k[0].slice(1);
+    if (t >= end) return k[k.length - 1].slice(1);
+    let i = 1;
+    while (k[i][0] < t) i++;
+    const a0 = k[i - 1], a1 = k[i];
+    if (a.interp === 'step') return a0.slice(1);
+    const f = a1[0] > a0[0] ? (t - a0[0]) / (a1[0] - a0[0]) : 1;
+    return a0.slice(1).map((v, j) => v + (a1[j + 1] - v) * f);
+  }
+  function animValue(l, name) {
+    if (!l.anims) return null;
+    let best = null;
+    Object.keys(l.anims).forEach((n) => { const a = l.anims[n]; if (a.name === name && (!best || a.t0 >= best.t0)) best = a; });
+    return best ? animAt(best, Date.now()) : null;
+  }
+  function animPlaying(l) {
+    if (!l.anims) return false;
+    const now = Date.now();
+    return Object.keys(l.anims).some((n) => { const a = l.anims[n]; return a.loop || now - a.t0 <= a.keys[a.keys.length - 1][0] + 20; });
+  }
   function drawEffect(l, t) {
     const e = compile(l.fs);
     if (e.err) {
@@ -187,6 +213,8 @@
       const u = gl.getUniformLocation(e.prog, info.name) || gl.getUniformLocation(e.prog, base);
       let entry = l.uniforms[base] || l.uniforms[info.name];
       let v = entry ? entry.v : null;
+      const av = animValue(l, base);           // a uniform animation (the 'animate' op) wins over the set value
+      if (av) v = av;
       if (info.name === 'u_time' && l.time) v = [t / 1000];
       if (!v || !u) continue;
       const width = { [gl.FLOAT]: 1, [gl.FLOAT_VEC2]: 2, [gl.FLOAT_VEC3]: 3, [gl.FLOAT_VEC4]: 4, [gl.FLOAT_MAT4]: 16 }[info.type];
@@ -311,7 +339,7 @@
   if (/[?&]car=0/.test(location.search)) document.getElementById('carview').checked = false;
   let frames = 0, lastFpsT = performance.now();
   function frame(t) {
-    const animated = scene.some((l) => l.kind === 'effect' && l.time);
+    const animated = scene.some((l) => l.kind === 'effect' && (l.time || animPlaying(l)));
     if (dirty || animated) {
       dirty = false;
       ctx.clearRect(0, 0, VW, VH);
